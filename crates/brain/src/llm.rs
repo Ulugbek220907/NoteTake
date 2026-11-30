@@ -36,9 +36,77 @@ pub fn list_local_gguf_models(models_dir: &Path) -> Result<Vec<LocalModelInfo>> 
     Ok(models)
 }
 
-/// Answers a question offline using hybrid retrieval over notes + recent habit analytics.
-/// If compiled with `llm` and a local `.gguf` file is selected, loads the model on demand,
-/// runs a short context-bounded completion (`n_ctx = 2048`), and immediately unloads it.
+/// Retrieval output needed to answer a question. Built while holding the DB lock,
+/// then consumed without it so a slow LLM run never blocks the rest of the app.
+pub struct BrainContext {
+    pub question: String,
+    pub sources: Vec<BrainSearchHit>,
+    pub report: crate::models::InsightsReport,
+}
+
+pub fn prepare_brain_context(
+    db: &mut CoreDb,
+    embedder: &BrainEmbedder,
+    today_str: &str,
+    question: &str,
+) -> Result<BrainContext> {
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("question cannot be empty");
+    }
+    let sources = hybrid_search(db, embedder, trimmed, 4)?;
+    let report = generate_insights(db, today_str)?;
+    Ok(BrainContext {
+        question: trimmed.to_string(),
+        sources,
+        report,
+    })
+}
+
+/// Produces the final answer. If compiled with `llm` and a local `.gguf` file is
+/// selected, loads the model on demand (`n_ctx = 2048`) and unloads it right after.
+pub fn answer_with_context(
+    models_dir: &Path,
+    ctx: BrainContext,
+    model_filename: Option<&str>,
+    started: Instant,
+) -> Result<BrainAnswer> {
+    let model_filename = model_filename.map(str::trim).filter(|s| !s.is_empty());
+
+    #[cfg(feature = "llm")]
+    if let Some(filename) = model_filename {
+        if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+            anyhow::bail!("invalid model filename");
+        }
+        let model_path = models_dir.join("gguf").join(filename);
+        if !model_path.exists() {
+            anyhow::bail!("model '{filename}' is no longer installed");
+        }
+        let context_block = build_rag_context(&ctx.sources, &ctx.report);
+        let reply = llm_runner::generate_answer(&model_path, &ctx.question, &context_block)?;
+        return Ok(BrainAnswer {
+            answer: reply,
+            sources: ctx.sources,
+            used_llm: true,
+            model_name: Some(filename.to_string()),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    #[cfg(not(feature = "llm"))]
+    let _ = (models_dir, model_filename);
+
+    let extractive = build_extractive_answer(&ctx.question, &ctx.sources, &ctx.report);
+    Ok(BrainAnswer {
+        answer: extractive,
+        sources: ctx.sources,
+        used_llm: false,
+        model_name: None,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Convenience wrapper: retrieval + answer in one call.
 pub fn ask_brain(
     db: &mut CoreDb,
     embedder: &BrainEmbedder,
@@ -48,41 +116,8 @@ pub fn ask_brain(
     model_filename: Option<&str>,
 ) -> Result<BrainAnswer> {
     let started = Instant::now();
-    let trimmed = question.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("question cannot be empty");
-    }
-
-    let sources = hybrid_search(db, embedder, trimmed, 4)?;
-    let report = generate_insights(db, today_str)?;
-
-    #[cfg(feature = "llm")]
-    if let Some(filename) = model_filename.filter(|s| !s.trim().is_empty()) {
-        let model_path = models_dir.join("gguf").join(filename);
-        if model_path.exists() {
-            let context_block = build_rag_context(&sources, &report);
-            let reply = llm_runner::generate_answer(&model_path, trimmed, &context_block)?;
-            return Ok(BrainAnswer {
-                answer: reply,
-                sources,
-                used_llm: true,
-                model_name: Some(filename.to_string()),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
-        }
-    }
-
-    #[cfg(not(feature = "llm"))]
-    let _ = (models_dir, model_filename);
-
-    let extractive = build_extractive_answer(trimmed, &sources, &report);
-    Ok(BrainAnswer {
-        answer: extractive,
-        sources,
-        used_llm: false,
-        model_name: None,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    let ctx = prepare_brain_context(db, embedder, today_str, question)?;
+    answer_with_context(models_dir, ctx, model_filename, started)
 }
 
 #[cfg(feature = "llm")]
@@ -134,15 +169,15 @@ fn build_extractive_answer(
     report: &crate::models::InsightsReport,
 ) -> String {
     let mut parts = Vec::new();
+    let _ = question;
     parts.push(format!(
-        "Offline Brain summary for \"{}\":\n• 7-day habit rate: {:.0}% ({} focus min)",
-        question,
+        "Last 7 days: {:.0}% of due habits completed, {} focus minutes.",
         report.snapshot.completion_rate * 100.0,
         report.snapshot.focus_minutes
     ));
 
     if !report.insights.is_empty() {
-        parts.push("\nDetected patterns:".to_string());
+        parts.push("\nPatterns".to_string());
         for ins in report.insights.iter().take(3) {
             parts.push(format!("• {}", ins.message));
         }
@@ -150,11 +185,11 @@ fn build_extractive_answer(
 
     if sources.is_empty() {
         parts.push(
-            "\nNo matching notes were found for this query yet. Try adding more tagged notes or rephrasing."
+            "\nNo notes matched this question. Try different words or add more notes."
                 .to_string(),
         );
     } else {
-        parts.push("\nTop matching notes:".to_string());
+        parts.push("\nRelated notes".to_string());
         for hit in sources {
             let excerpt: String = hit.note.body_md.trim().chars().take(160).collect();
             parts.push(format!(
@@ -171,10 +206,6 @@ fn build_extractive_answer(
         }
     }
 
-    parts.push(
-        "\n(Tip: Add a tiny 0.5B GGUF model in Settings/Brain for conversational synthesis.)"
-            .to_string(),
-    );
     parts.join("\n")
 }
 

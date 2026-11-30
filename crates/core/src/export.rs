@@ -2,7 +2,8 @@ use crate::db::CoreDb;
 use crate::error::{CoreError, Result};
 use crate::models::{AppExport, Habit, HabitLog, ImportStats, Note};
 use chrono::Utc;
-use rusqlite::params;
+use crate::notes::validate_date;
+use rusqlite::{OptionalExtension, params};
 use std::path::Path;
 
 impl CoreDb {
@@ -48,10 +49,21 @@ impl CoreDb {
         for h in &data.habits {
             upsert_habit_tx(&tx, h)?;
         }
+        let mut habit_logs = 0usize;
         for l in &data.habit_logs {
+            // Skip orphaned or malformed logs instead of failing the whole import.
+            if validate_date(&l.date).is_err() || !habit_exists(&tx, &l.habit_id)? {
+                continue;
+            }
             upsert_log_tx(&tx, l)?;
+            habit_logs += 1;
         }
+        let mut daily_checkins = 0usize;
         for c in &data.daily_checkins {
+            if validate_date(&c.date).is_err() {
+                continue;
+            }
+            daily_checkins += 1;
             tx.execute(
                 "
                 INSERT INTO daily_checkins (date, mood, energy, summary, updated_at)
@@ -72,15 +84,21 @@ impl CoreDb {
             )?;
         }
         for n in &data.notes {
-            upsert_note_tx(&tx, n)?;
+            let mut note = n.clone();
+            if let Some(ref hid) = note.habit_id {
+                if !habit_exists(&tx, hid)? {
+                    note.habit_id = None;
+                }
+            }
+            upsert_note_tx(&tx, &note)?;
         }
 
         tx.commit()?;
 
         Ok(ImportStats {
             habits: data.habits.len(),
-            habit_logs: data.habit_logs.len(),
-            daily_checkins: data.daily_checkins.len(),
+            habit_logs,
+            daily_checkins,
             notes: data.notes.len(),
         })
     }
@@ -146,6 +164,13 @@ impl CoreDb {
 
         Ok(notes.len())
     }
+}
+
+fn habit_exists(tx: &rusqlite::Transaction<'_>, habit_id: &str) -> Result<bool> {
+    Ok(tx
+        .query_row("SELECT 1 FROM habits WHERE id = ?1", params![habit_id], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 fn upsert_habit_tx(tx: &rusqlite::Transaction<'_>, h: &Habit) -> Result<()> {
@@ -237,6 +262,7 @@ fn upsert_note_tx(tx: &rusqlite::Transaction<'_>, n: &Note) -> Result<()> {
         "INSERT INTO notes_fts (note_id, title, body_md, tags) VALUES (?1, ?2, ?3, ?4)",
         params![n.id, n.title, n.body_md, tags_fts],
     )?;
+    tx.execute("DELETE FROM note_embeddings WHERE note_id = ?1", params![n.id])?;
     Ok(())
 }
 
@@ -283,5 +309,19 @@ mod tests {
 
         let hits = db2.search_notes_fts("Offline", 5).unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn merge_import_skips_orphans_instead_of_failing() {
+        let json = r#"{
+            "version": 1, "exported_at": 0, "habits": [], "daily_checkins": [],
+            "habit_logs": [{"id":"l1","habit_id":"missing","date":"2026-11-30","value":1.0,"duration_secs":0,"note_id":null,"logged_at":0}],
+            "notes": [{"id":"n1","title":"T","body_md":"b","tags":[],"date":null,"habit_id":"missing","pinned":false,"created_at":0,"updated_at":0}]
+        }"#;
+        let mut db = CoreDb::open_in_memory().unwrap();
+        let stats = db.import_json(json, false).unwrap();
+        assert_eq!(stats.habit_logs, 0);
+        assert_eq!(stats.notes, 1);
+        assert!(db.get_note("n1").unwrap().habit_id.is_none());
     }
 }

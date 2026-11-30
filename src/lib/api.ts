@@ -18,21 +18,89 @@ import type {
   UpsertNoteInput,
 } from "./types";
 
-export function todayIsoDate(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
+function toIso(dt: Date): string {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
 }
 
-export function shiftIsoDate(iso: string, deltaDays: number): string {
+export function parseIso(iso: string): Date {
   const [y, m, d] = iso.split("-").map(Number);
-  const dt = new Date(y, m - 1, d + deltaDays);
-  const yy = dt.getFullYear();
-  const mm = String(dt.getMonth() + 1).padStart(2, "0");
-  const dd = String(dt.getDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
+  return new Date(y, m - 1, d);
+}
+
+export function todayIsoDate(): string {
+  return toIso(new Date());
+}
+
+export function isoFromEpoch(secs: number): string {
+  return toIso(new Date(secs * 1000));
+}
+
+export function shiftIsoDate(iso: string, deltaDays: number): string {
+  const dt = parseIso(iso);
+  dt.setDate(dt.getDate() + deltaDays);
+  return toIso(dt);
+}
+
+/** Monday..Sunday ISO dates of the week containing `iso`. */
+export function weekDates(iso: string): string[] {
+  const dt = parseIso(iso);
+  const offset = (dt.getDay() + 6) % 7;
+  const monday = shiftIsoDate(iso, -offset);
+  return Array.from({ length: 7 }, (_, i) => shiftIsoDate(monday, i));
+}
+
+/** 1 = Monday .. 7 = Sunday */
+export function isoWeekday(iso: string): number {
+  return ((parseIso(iso).getDay() + 6) % 7) + 1;
+}
+
+export function formatLongDate(iso: string): string {
+  return parseIso(iso).toLocaleDateString(undefined, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
+}
+
+export function formatMediumDate(iso: string): string {
+  const dt = parseIso(iso);
+  const sameYear = dt.getFullYear() === new Date().getFullYear();
+  return dt.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
+}
+
+export function relativeDayLabel(iso: string, today = todayIsoDate()): string {
+  if (iso === today) return "Today";
+  if (iso === shiftIsoDate(today, -1)) return "Yesterday";
+  return parseIso(iso).toLocaleDateString(undefined, { weekday: "long" });
+}
+
+/** iOS Notes-style timestamp: time for today, "Yesterday", weekday this week, else date. */
+export function formatNoteTimestamp(secs: number): string {
+  const dt = new Date(secs * 1000);
+  const iso = toIso(dt);
+  const today = todayIsoDate();
+  if (iso === today) return dt.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (iso === shiftIsoDate(today, -1)) return "Yesterday";
+  if (iso > shiftIsoDate(today, -7)) return dt.toLocaleDateString(undefined, { weekday: "long" });
+  return dt.toLocaleDateString(undefined, { day: "numeric", month: "numeric", year: "2-digit" });
+}
+
+export function formatFullTimestamp(secs: number): string {
+  return new Date(secs * 1000).toLocaleString(undefined, {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 export function formatDuration(secs: number): string {
@@ -43,7 +111,12 @@ export function formatDuration(secs: number): string {
   if (hrs > 0) {
     return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
   }
-  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+export function formatNumber(n: number): string {
+  const rounded = Math.round(n * 10) / 10;
+  return rounded.toLocaleString(undefined, { maximumFractionDigits: 1 });
 }
 
 export function formatBytes(bytes: number): string {

@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+#[cfg(feature = "neural")]
+use anyhow::Context;
+use anyhow::Result;
 use chrono::Utc;
 use mindhabit_core::{CoreDb, Note, NoteFilter};
 use rusqlite::params;
