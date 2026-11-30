@@ -1,0 +1,31 @@
+[package]
+name = "mindhabit-brain"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["neural"]
+neural = [
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:candle-transformers",
+    "dep:tokenizers",
+]
+llm = ["dep:llama-cpp-2", "dep:encoding_rs"]
+
+[dependencies]
+mindhabit-core = { path = "../core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+thiserror = "2"
+anyhow = "1"
+
+candle-core = { version = "0.11.1", optional = true }
+candle-nn = { version = "0.11.1", optional = true }
+candle-transformers = { version = "0.11.1", optional = true }
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
+
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["android-static-stdcxx"], optional = true }
+encoding_rs = { version = "0.8", optional = true }
