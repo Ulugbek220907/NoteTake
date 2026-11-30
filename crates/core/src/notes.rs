@@ -160,6 +160,14 @@ impl CoreDb {
         };
 
         let tx = self.conn.transaction()?;
+        let habit_opt = match habit_opt {
+            Some(h) => tx
+                .query_row("SELECT id FROM habits WHERE id = ?1", params![h], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?,
+            None => None,
+        };
         let existing_created: Option<i64> = tx
             .query_row(
                 "SELECT created_at FROM notes WHERE id = ?1",
@@ -200,6 +208,9 @@ impl CoreDb {
             "INSERT INTO notes_fts (note_id, title, body_md, tags) VALUES (?1, ?2, ?3, ?4)",
             params![id, final_title, input.body_md, tags_fts],
         )?;
+        // Content changed: drop cached vectors so the brain re-embeds this note
+        // (timestamps alone miss edits made within the same second).
+        tx.execute("DELETE FROM note_embeddings WHERE note_id = ?1", params![id])?;
         tx.commit()?;
 
         self.get_note(&id)
@@ -231,37 +242,40 @@ impl CoreDb {
     }
 
     pub fn list_notes(&self, filter: NoteFilter) -> Result<Vec<Note>> {
-        let limit = filter.limit.unwrap_or(200) as i64;
-        let mut stmt = self.conn.prepare(
-            "
-            SELECT id, title, body_md, tags_json, date, habit_id, pinned, created_at, updated_at
-            FROM notes
-            ORDER BY pinned DESC, updated_at DESC
-            LIMIT ?1
-            ",
-        )?;
-        let rows = stmt.query_map(params![limit], row_to_note)?;
-        let tag_filter = filter.tag.map(|t| t.trim().trim_start_matches('#').to_lowercase());
+        use rusqlite::types::Value;
 
+        // Filters are applied in SQL so that LIMIT counts matching notes only.
+        let mut sql = String::from(
+            "SELECT id, title, body_md, tags_json, date, habit_id, pinned, created_at, updated_at
+             FROM notes WHERE 1 = 1",
+        );
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(d) = filter.date.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            sql.push_str(" AND date = ?");
+            args.push(Value::Text(d.to_string()));
+        }
+        if let Some(h) = filter.habit_id.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            sql.push_str(" AND habit_id = ?");
+            args.push(Value::Text(h.to_string()));
+        }
+        if let Some(tag) = filter
+            .tag
+            .as_deref()
+            .map(|t| t.trim().trim_start_matches('#').to_lowercase())
+            .filter(|t| !t.is_empty())
+        {
+            sql.push_str(" AND EXISTS (SELECT 1 FROM json_each(notes.tags_json) WHERE json_each.value = ?)");
+            args.push(Value::Text(tag));
+        }
+        sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT ?");
+        args.push(Value::Integer(filter.limit.unwrap_or(200).max(1) as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_note)?;
         let mut notes = Vec::new();
         for row in rows {
-            let note = row?;
-            if let Some(ref d) = filter.date {
-                if note.date.as_deref() != Some(d.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ref h) = filter.habit_id {
-                if note.habit_id.as_deref() != Some(h.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ref tag) = tag_filter {
-                if !tag.is_empty() && !note.tags.iter().any(|t| t == tag) {
-                    continue;
-                }
-            }
-            notes.push(note);
+            notes.push(row?);
         }
         Ok(notes)
     }
@@ -385,6 +399,46 @@ mod tests {
         db.delete_note(&n1.id).unwrap();
         let hits_after = db.search_notes_fts("energized", 10).unwrap();
         assert!(hits_after.is_empty());
+    }
+
+    #[test]
+    fn list_notes_filters_before_limit() {
+        let mut db = CoreDb::open_in_memory().unwrap();
+        for i in 0..5 {
+            db.upsert_note(UpsertNoteInput {
+                id: None,
+                title: format!("Plain {i}"),
+                body_md: "x".into(),
+                tags: vec![],
+                date: None,
+                habit_id: None,
+                pinned: false,
+            })
+            .unwrap();
+        }
+        db.upsert_note(UpsertNoteInput {
+            id: None,
+            title: "Tagged".into(),
+            body_md: "y".into(),
+            tags: vec!["focus".into()],
+            date: None,
+            habit_id: None,
+            pinned: false,
+        })
+        .unwrap();
+        // Make the tagged note the oldest so a post-LIMIT filter would miss it.
+        db.conn
+            .execute("UPDATE notes SET updated_at = 0 WHERE title = 'Tagged'", [])
+            .unwrap();
+        let hits = db
+            .list_notes(NoteFilter {
+                tag: Some("#Focus".into()),
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Tagged");
     }
 
     #[test]

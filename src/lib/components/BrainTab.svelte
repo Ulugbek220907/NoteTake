@@ -1,183 +1,435 @@
 <script lang="ts">
-  import { api, todayIsoDate } from "$lib/api";
-  import type { BrainAnswer, BrainStatus, InsightsReport } from "$lib/types";
+  import { api, formatMediumDate } from "$lib/api";
+  import type { BrainAnswer, BrainStatus, HabitInsight, InsightsReport } from "$lib/types";
+  import { showError } from "$lib/ui.svelte";
+  import { untrack } from "svelte";
+  import Icon from "./Icon.svelte";
+  import NavHeader from "./NavHeader.svelte";
 
   interface Props {
+    today: string;
     onOpenNote: (noteId: string) => void;
-    onError: (msg: string) => void;
   }
 
-  let { onOpenNote, onError }: Props = $props();
+  let { today, onOpenNote }: Props = $props();
+
+  const SUGGESTIONS = [
+    "What habits lift my mood?",
+    "How did my last week go?",
+    "What did I write about sleep?",
+  ];
+
+  const MODEL_KEY = "mindhabit.brain.model";
 
   let status = $state<BrainStatus | null>(null);
   let report = $state<InsightsReport | null>(null);
   let question = $state("");
-  let selectedModel = $state<string>("");
+  let selectedModel = $state("");
   let asking = $state(false);
   let answer = $state<BrainAnswer | null>(null);
+  let askedQuestion = $state("");
 
-  const quickPrompts = [
-    "What habits boost my mood and energy?",
-    "Summarize my last 7 days",
-    "What notes mention focus or sleep?",
-  ];
+  const models = $derived(status?.llm_supported ? status.gguf_models : []);
+  const trend = $derived(
+    report ? Math.round((report.snapshot.completion_rate - report.snapshot.prev_completion_rate) * 100) : 0,
+  );
 
-  export async function refresh() {
+  $effect(() => {
+    const t = today;
+    untrack(() => refresh(t));
+  });
+
+  async function refresh(t = today) {
     try {
-      const [s, r] = await Promise.all([
-        api.getBrainStatus(),
-        api.getInsights(todayIsoDate()),
-      ]);
+      const [s, r] = await Promise.all([api.getBrainStatus(), api.getInsights(t)]);
       status = s;
       report = r;
-      if (!selectedModel && s.gguf_models.length > 0 && s.llm_supported) {
-        selectedModel = s.gguf_models[0].filename;
+      const installed = s.llm_supported ? s.gguf_models.map((m) => m.filename) : [];
+      let saved = "";
+      try {
+        saved = localStorage.getItem(MODEL_KEY) ?? "";
+      } catch {
+        /* storage unavailable */
       }
+      if (selectedModel && !installed.includes(selectedModel)) selectedModel = "";
+      if (!selectedModel && saved && installed.includes(saved)) selectedModel = saved;
     } catch (e) {
-      onError(String(e));
+      showError(e);
     }
   }
 
-  $effect(() => {
-    refresh();
-  });
+  function rememberModel() {
+    try {
+      localStorage.setItem(MODEL_KEY, selectedModel);
+    } catch {
+      /* storage unavailable */
+    }
+  }
 
-  async function submitQuestion(qText = question) {
-    const trimmed = qText.trim();
-    if (!trimmed) return;
+  async function submitQuestion(text = question) {
+    const trimmed = text.trim();
+    if (!trimmed || asking) return;
     question = trimmed;
     asking = true;
     try {
-      answer = await api.askBrain(
-        trimmed,
-        todayIsoDate(),
-        selectedModel ? selectedModel : null,
-      );
+      answer = await api.askBrain(trimmed, today, selectedModel || null);
+      askedQuestion = trimmed;
     } catch (e) {
-      onError(String(e));
+      showError(e);
     } finally {
       asking = false;
     }
   }
 
-  function categoryBadge(cat: string): string {
-    if (cat === "streak_risk") return "pill-warning";
-    if (cat === "mood_correlation" || cat === "energy_correlation") return "pill-success";
-    return "pill-accent";
+  function insightStyle(ins: HabitInsight): { icon: string; color: string } {
+    switch (ins.category) {
+      case "streak_risk":
+        return { icon: "flame", color: "var(--orange)" };
+      case "mood_correlation":
+        return { icon: "heart", color: "var(--pink)" };
+      case "energy_correlation":
+        return { icon: "bolt", color: "var(--yellow)" };
+      case "momentum":
+        return { icon: ins.title.includes("down") ? "trend-down" : "trend-up", color: "var(--blue)" };
+      default:
+        return { icon: "sparkles", color: "var(--indigo)" };
+    }
+  }
+
+  function fmtScore(v: number | null): string {
+    return v === null ? "--" : v.toFixed(1);
   }
 </script>
 
-<div class="between">
-  <h2 style="margin: 0; font-size: 1.15rem;">Offline Brain</h2>
-  {#if status}
-    <span class="pill pill-accent">
-      {status.neural_model_installed ? "🧠 MiniLM Neural" : "⚡ Instant Hash"} · {status.indexed_notes}/{status.total_notes}
-    </span>
+<NavHeader title="Brain" eyebrow="On-device and private" />
+
+<div class="stack">
+  {#if report}
+    <section>
+      <div class="section-header prominent">Last 7 days</div>
+      <div class="highlights">
+        <div class="card highlight">
+          <div class="hl-label" style="color: var(--green);"><Icon name="today" size={15} stroke={2.4} /> Completion</div>
+          <div class="hl-value rounded-digits">{Math.round(report.snapshot.completion_rate * 100)}<span class="hl-unit">%</span></div>
+          <div class="hl-foot footnote" class:up={trend > 0} class:down={trend < 0}>
+            {#if trend !== 0}
+              <Icon name={trend > 0 ? "trend-up" : "trend-down"} size={14} stroke={2.4} />
+              {Math.abs(trend)}% vs prior week
+            {:else}
+              Same as prior week
+            {/if}
+          </div>
+        </div>
+        <div class="card highlight">
+          <div class="hl-label" style="color: var(--orange);"><Icon name="timer" size={15} stroke={2.4} /> Focus</div>
+          <div class="hl-value rounded-digits">{report.snapshot.focus_minutes}<span class="hl-unit">min</span></div>
+          <div class="hl-foot footnote">{report.snapshot.notes_written} notes written</div>
+        </div>
+        <div class="card highlight">
+          <div class="hl-label" style="color: var(--pink);"><Icon name="heart" size={15} stroke={2.4} /> Mood</div>
+          <div class="hl-value rounded-digits">{fmtScore(report.snapshot.avg_mood)}<span class="hl-unit">/5</span></div>
+          <div class="hl-foot footnote">Average check-in</div>
+        </div>
+        <div class="card highlight">
+          <div class="hl-label" style="color: var(--yellow);"><Icon name="bolt" size={15} stroke={2.4} /> Energy</div>
+          <div class="hl-value rounded-digits">{fmtScore(report.snapshot.avg_energy)}<span class="hl-unit">/5</span></div>
+          <div class="hl-foot footnote">Average check-in</div>
+        </div>
+      </div>
+    </section>
   {/if}
-</div>
 
-{#if report}
-  <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;">
-    <div class="card">
-      <div class="small muted">7-Day Habits</div>
-      <div style="font-size: 1.35rem; font-weight: 700;">
-        {Math.round(report.snapshot.completion_rate * 100)}%
-      </div>
-      <div class="small muted">
-        prev: {Math.round(report.snapshot.prev_completion_rate * 100)}%
-      </div>
-    </div>
-    <div class="card">
-      <div class="small muted">Mood / Energy</div>
-      <div style="font-size: 1.35rem; font-weight: 700;">
-        {report.snapshot.avg_mood ? report.snapshot.avg_mood.toFixed(1) : "–"} /
-        {report.snapshot.avg_energy ? report.snapshot.avg_energy.toFixed(1) : "–"}
-      </div>
-      <div class="small muted">
-        {report.snapshot.focus_minutes}m focus · {report.snapshot.notes_written} notes
-      </div>
-    </div>
-  </div>
-{/if}
+  <section>
+    <div class="section-header prominent">Ask</div>
+    <div class="card ask">
+      <form
+        class="ask-field"
+        onsubmit={(e) => {
+          e.preventDefault();
+          submitQuestion();
+        }}
+      >
+        <input
+          placeholder="Ask about your habits or notes"
+          aria-label="Question"
+          enterkeyhint="send"
+          bind:value={question}
+          disabled={asking}
+        />
+        <button class="send" type="submit" aria-label="Ask" disabled={asking || !question.trim()}>
+          {#if asking}
+            <span class="spinner" aria-hidden="true"></span>
+          {:else}
+            <Icon name="arrow-up" size={18} stroke={2.8} />
+          {/if}
+        </button>
+      </form>
 
-<div class="card">
-  <div class="between" style="margin-bottom: 8px;">
-    <h3 class="card-title" style="margin: 0;">Ask Your Second Brain</h3>
-    <select class="select" style="max-width: 210px; padding: 5px 8px; font-size: 0.78rem;" bind:value={selectedModel}>
-      <option value="">Instant Extractive (0 MB RAM)</option>
-      {#if status?.llm_supported}
-        {#each status.gguf_models as m}
-          <option value={m.filename}>🤖 {m.filename}</option>
+      <div class="chip-scroll suggestions">
+        {#each SUGGESTIONS as s (s)}
+          <button class="chip" disabled={asking} onclick={() => submitQuestion(s)}>{s}</button>
         {/each}
-      {/if}
-    </select>
-  </div>
-
-  <div class="row" style="margin-bottom: 8px;">
-    <input
-      class="input"
-      placeholder="Ask about your habits, mood, or notes…"
-      bind:value={question}
-      onkeydown={(e) => {
-        if (e.key === "Enter") submitQuestion();
-      }}
-    />
-    <button class="btn btn-primary" disabled={asking} onclick={() => submitQuestion()}>
-      {asking ? "Thinking…" : "Ask"}
-    </button>
-  </div>
-
-  <div class="row wrap">
-    {#each quickPrompts as qp}
-      <button class="pill" onclick={() => submitQuestion(qp)}>{qp}</button>
-    {/each}
-  </div>
-
-  {#if answer}
-    <div
-      style="margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--bg-input); border: 1px solid var(--border);"
-    >
-      <div class="between" style="margin-bottom: 6px;">
-        <span class="pill pill-accent">
-          {answer.used_llm ? `🤖 ${answer.model_name}` : "⚡ Grounded Synthesis"}
-        </span>
-        <span class="small muted">{answer.elapsed_ms} ms</span>
       </div>
-      <div style="white-space: pre-wrap; font-size: 0.92rem;">{answer.answer}</div>
 
+      <label class="model-row">
+        <span class="muted subhead">Answer with</span>
+        <span class="model-select">
+          <select bind:value={selectedModel} onchange={rememberModel} aria-label="Answer engine">
+            <option value="">Quick summary</option>
+            {#each models as m (m.filename)}
+              <option value={m.filename}>{m.filename.replace(/\.gguf$/i, "")}</option>
+            {/each}
+          </select>
+          <Icon name="chevron-down" size={14} stroke={2.4} />
+        </span>
+      </label>
+      {#if asking && selectedModel}
+        <div class="footnote muted">Loading the model on this device. This can take a little while.</div>
+      {/if}
+    </div>
+
+    {#if answer}
+      <div class="card answer">
+        <div class="answer-head caption muted">
+          <span>{answer.used_llm ? answer.model_name?.replace(/\.gguf$/i, "") : "Quick summary"}</span>
+          <span class="numeric elapsed">{answer.elapsed_ms < 1000 ? `${answer.elapsed_ms} ms` : `${(answer.elapsed_ms / 1000).toFixed(1)} s`}</span>
+        </div>
+        <div class="answer-q">{askedQuestion}</div>
+        <div class="answer-text">{answer.answer}</div>
+      </div>
       {#if answer.sources.length > 0}
-        <div class="small muted" style="margin-top: 10px; margin-bottom: 5px;">Sources:</div>
-        <div class="row wrap">
+        <div class="section-header" style="margin-top: 20px;">Sources</div>
+        <div class="list">
           {#each answer.sources as src (src.note.id)}
-            <button class="pill" onclick={() => onOpenNote(src.note.id)}>
-              📄 {src.note.title}
+            <button class="row with-icon" onclick={() => onOpenNote(src.note.id)}>
+              <span class="icon-tile" style="background: var(--yellow);"><Icon name="doc" size={16} /></span>
+              <span class="row-main">
+                <span class="row-title">{src.note.title}</span>
+                <span class="row-subtitle">{src.note.date ? formatMediumDate(src.note.date) : "Undated"}</span>
+              </span>
+              <span class="row-chevron"><Icon name="chevron-right" size={18} /></span>
             </button>
           {/each}
         </div>
       {/if}
-    </div>
-  {/if}
+    {/if}
+  </section>
+
+  <section>
+    <div class="section-header prominent">Patterns</div>
+    {#if !report || report.insights.length === 0}
+      <div class="card empty">
+        <div class="empty-icon"><Icon name="sparkles" size={40} stroke={1.5} /></div>
+        <div class="empty-title">Nothing to show yet</div>
+        <div class="empty-body">Log habits and daily mood and energy for a week or so. Patterns and streak alerts appear here.</div>
+      </div>
+    {:else}
+      <div class="list">
+        {#each report.insights as ins, i (i)}
+          {@const st = insightStyle(ins)}
+          <div class="row with-icon insight">
+            <span class="icon-tile" style={`background:${st.color}`}><Icon name={st.icon} size={16} stroke={2.2} /></span>
+            <span class="row-main">
+              <span class="row-title strong wrap-title">{ins.title}</span>
+              <span class="row-subtitle wrap">{ins.message}</span>
+            </span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if status}
+      <div class="section-footer">
+        Search uses {status.neural_model_installed ? "the MiniLM neural model" : "the built-in instant engine"}.
+        {status.indexed_notes} of {status.total_notes} notes indexed.
+      </div>
+    {/if}
+  </section>
 </div>
 
-<div class="card">
-  <h3 class="card-title">Pattern Insights (Zero-Heat Analytics)</h3>
-  {#if !report || report.insights.length === 0}
-    <div class="small muted">
-      Log a few days of habits plus mood/energy check-ins and MindHabit will surface correlations and streak alerts here.
-    </div>
-  {:else}
-    <div style="display: flex; flex-direction: column; gap: 8px;">
-      {#each report.insights as ins}
-        <div
-          style="padding: 10px; border-radius: 10px; background: var(--bg-input); border: 1px solid var(--border);"
-        >
-          <div class="between" style="margin-bottom: 4px;">
-            <strong style="font-size: 0.9rem;">{ins.title}</strong>
-            <span class={`pill ${categoryBadge(ins.category)}`}>{ins.category.replace("_", " ")}</span>
-          </div>
-          <div class="small muted">{ins.message}</div>
-        </div>
-      {/each}
-    </div>
-  {/if}
-</div>
+<style>
+  .highlights {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  .highlight {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .hl-label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .hl-value {
+    font-size: 30px;
+    font-weight: 700;
+    line-height: 1.15;
+  }
+
+  .hl-unit {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--label-2);
+    margin-left: 2px;
+  }
+
+  .hl-foot {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--label-2);
+  }
+
+  .hl-foot.up {
+    color: var(--green);
+  }
+
+  .hl-foot.down {
+    color: var(--red);
+  }
+
+  .ask {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ask-field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 42px;
+    padding: 0 5px 0 14px;
+    border-radius: 21px;
+    border: 1px solid var(--separator);
+    background: var(--surface);
+  }
+
+  .ask-field input {
+    flex: 1;
+    min-width: 0;
+    font-size: 17px;
+    height: 100%;
+  }
+
+  .send {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .send:disabled {
+    background: var(--fill-strong);
+    color: var(--label-3);
+  }
+
+  .spinner {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 2px solid var(--label-3);
+    border-top-color: var(--label);
+    animation: spin 0.8s linear infinite;
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .suggestions {
+    margin: 0;
+    padding: 0;
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+
+  .elapsed {
+    text-transform: none;
+  }
+
+  .suggestions .chip {
+    background: var(--fill);
+    font-size: 14px;
+    height: 30px;
+  }
+
+  .model-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-top: 10px;
+    border-top: 0.5px solid var(--separator);
+  }
+
+  .model-select {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--accent);
+  }
+
+  .model-select select {
+    appearance: none;
+    -webkit-appearance: none;
+    font-size: 15px;
+    color: var(--accent);
+    text-align: right;
+    text-align-last: right;
+    max-width: 200px;
+    cursor: pointer;
+  }
+
+  .answer {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .answer-head {
+    display: flex;
+    justify-content: space-between;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    font-weight: 600;
+  }
+
+  .answer-q {
+    font-size: 17px;
+    font-weight: 600;
+  }
+
+  .answer-text {
+    white-space: pre-wrap;
+    font-size: 16px;
+    line-height: 1.45;
+  }
+
+  .insight {
+    align-items: flex-start;
+  }
+
+  .insight .icon-tile {
+    margin-top: 2px;
+  }
+
+  .wrap-title {
+    white-space: normal;
+  }
+</style>

@@ -2,8 +2,8 @@ use chrono::Local;
 use mindhabit_brain::embeddings::count_indexed_notes;
 use mindhabit_brain::{
     BrainAnswer, BrainEmbedder, BrainSearchHit, BrainStatus, InsightsReport, RelatedNote,
-    ask_brain as brain_ask, find_related_notes, generate_insights, hybrid_search,
-    list_local_gguf_models, sync_note_embeddings,
+    answer_with_context, find_related_notes, generate_insights, hybrid_search,
+    list_local_gguf_models, prepare_brain_context, sync_note_embeddings,
 };
 use mindhabit_core::{
     CoreDb, CreateHabitInput, DailyCheckin, Habit, HabitLog, HeatmapDay, ImportStats, Note,
@@ -51,6 +51,40 @@ fn to_file_path(source: &str) -> FilePath {
     source
         .parse::<FilePath>()
         .unwrap_or_else(|_| FilePath::Path(PathBuf::from(source)))
+}
+
+/// Best-effort human file name from a path or an Android `content://` URI
+/// (whose last segment is a percent-encoded document id like `primary%3ADownload%2Fm.gguf`).
+fn display_name_from_source(source: &str) -> String {
+    let last = source.rsplit('/').next().unwrap_or(source);
+    let decoded = percent_decode(last);
+    decoded
+        .rsplit(['/', ':', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("imported-model.gguf")
+        .to_string()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[tauri::command]
@@ -300,17 +334,17 @@ async fn ask_brain(
     let target = date.unwrap_or_else(today_local);
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = lock_db(&db_arc)?;
-        let embedder = lock_embedder(&emb_arc)?;
-        brain_ask(
-            &mut db,
-            &embedder,
-            &models_dir,
-            &target,
-            &question,
-            model_filename.as_deref(),
-        )
-        .map_err(|e| e.to_string())
+        let started = std::time::Instant::now();
+        // Hold the locks only for retrieval; the LLM run happens without them so
+        // the rest of the app stays responsive while the model is thinking.
+        let ctx = {
+            let mut db = lock_db(&db_arc)?;
+            let embedder = lock_embedder(&emb_arc)?;
+            prepare_brain_context(&mut db, &embedder, &target, &question)
+                .map_err(|e| e.to_string())?
+        };
+        answer_with_context(&models_dir, ctx, model_filename.as_deref(), started)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("task failed: {e}"))?
@@ -327,13 +361,43 @@ fn stream_download(app: &AppHandle, kind: &str, url: &str, dest: &Path) -> Resul
         .to_string();
 
     let tmp_path = dest.with_extension("part");
+    let result = stream_to_file(app, kind, url, &tmp_path, &filename);
+    match result {
+        Ok((downloaded, total_bytes)) => {
+            std::fs::rename(&tmp_path, dest).map_err(|e| e.to_string())?;
+            let _ = app.emit(
+                "model-download-progress",
+                DownloadProgress {
+                    kind: kind.to_string(),
+                    file: filename,
+                    downloaded_bytes: downloaded,
+                    total_bytes: total_bytes.or(Some(downloaded)),
+                    done: true,
+                },
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+fn stream_to_file(
+    app: &AppHandle,
+    kind: &str,
+    url: &str,
+    tmp_path: &Path,
+    filename: &str,
+) -> Result<(u64, Option<u64>), String> {
     let mut resp = ureq::get(url)
         .call()
         .map_err(|e| format!("download failed ({url}): {e}"))?;
 
     let total_bytes = resp.body().content_length();
     let mut reader = resp.body_mut().as_reader();
-    let mut out = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+    let mut out = std::fs::File::create(tmp_path).map_err(|e| e.to_string())?;
 
     let mut buf = vec![0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
@@ -353,7 +417,7 @@ fn stream_download(app: &AppHandle, kind: &str, url: &str, dest: &Path) -> Resul
                 "model-download-progress",
                 DownloadProgress {
                     kind: kind.to_string(),
-                    file: filename.clone(),
+                    file: filename.to_string(),
                     downloaded_bytes: downloaded,
                     total_bytes,
                     done: false,
@@ -363,21 +427,12 @@ fn stream_download(app: &AppHandle, kind: &str, url: &str, dest: &Path) -> Resul
     }
 
     out.flush().map_err(|e| e.to_string())?;
-    drop(out);
-    std::fs::rename(&tmp_path, dest).map_err(|e| e.to_string())?;
-
-    let _ = app.emit(
-        "model-download-progress",
-        DownloadProgress {
-            kind: kind.to_string(),
-            file: filename,
-            downloaded_bytes: downloaded,
-            total_bytes: total_bytes.or(Some(downloaded)),
-            done: true,
-        },
-    );
-
-    Ok(())
+    if let Some(total) = total_bytes {
+        if downloaded != total {
+            return Err(format!("download incomplete ({downloaded} of {total} bytes)"));
+        }
+    }
+    Ok((downloaded, total_bytes))
 }
 
 #[tauri::command]
@@ -478,15 +533,17 @@ async fn import_local_gguf(
             .open(fp, opts)
             .map_err(|e| format!("failed to open selected file: {e}"))?;
 
+        let mut magic = [0u8; 4];
+        src_file
+            .read_exact(&mut magic)
+            .map_err(|_| "selected file is too small to be a GGUF model".to_string())?;
+        if &magic != b"GGUF" {
+            return Err("selected file is not a GGUF model".into());
+        }
+
         let raw_name = filename
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                Path::new(&source)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| "imported-model.gguf".to_string());
+            .unwrap_or_else(|| display_name_from_source(&source));
 
         let sanitized: String = raw_name
             .chars()
@@ -498,6 +555,12 @@ async fn import_local_gguf(
                 }
             })
             .collect();
+        let sanitized = sanitized.trim_matches('.').to_string();
+        let sanitized = if sanitized.is_empty() {
+            "imported-model".to_string()
+        } else {
+            sanitized
+        };
         let final_name = if sanitized.to_lowercase().ends_with(".gguf") {
             sanitized
         } else {
@@ -510,7 +573,14 @@ async fn import_local_gguf(
         let tmp = dest.with_extension("part");
 
         let mut dst_file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        std::io::copy(&mut src_file, &mut dst_file).map_err(|e| e.to_string())?;
+        let copy_result = dst_file
+            .write_all(&magic)
+            .and_then(|_| std::io::copy(&mut src_file, &mut dst_file).map(|_| ()));
+        if let Err(e) = copy_result {
+            drop(dst_file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to copy model: {e}"));
+        }
         dst_file.flush().map_err(|e| e.to_string())?;
         drop(dst_file);
         std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;

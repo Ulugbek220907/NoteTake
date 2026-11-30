@@ -5,7 +5,7 @@ use crate::models::{
     TodayDashboard, UpdateHabitInput,
 };
 use crate::notes::validate_date;
-use chrono::{Datelike, Duration, IsoWeek, NaiveDate, Utc};
+use chrono::{Datelike, Duration, IsoWeek, Local, NaiveDate, TimeZone, Utc};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -40,6 +40,67 @@ pub fn is_due_on_date(schedule: &ScheduleKind, date: NaiveDate) -> bool {
             days.contains(&wd)
         }
         ScheduleKind::TimesPerWeek { .. } => true,
+    }
+}
+
+type DayTotals = HashMap<NaiveDate, (f64, i64)>;
+
+fn local_date_from_ts(ts: i64) -> Option<NaiveDate> {
+    Local.timestamp_opt(ts, 0).single().map(|dt| dt.date_naive())
+}
+
+fn met_target(habit: &Habit, value: f64) -> bool {
+    value + 1e-6 >= habit.target_value
+}
+
+fn done_on(habit: &Habit, logs: Option<&DayTotals>, date: NaiveDate) -> bool {
+    logs.and_then(|m| m.get(&date))
+        .map(|(v, _)| met_target(habit, *v))
+        .unwrap_or(false)
+}
+
+/// First day a habit can count as due: the local creation date, or an earlier
+/// back-filled log date. Days before this are not counted against the user.
+pub fn habit_start_date(habit: &Habit, logs: Option<&DayTotals>) -> NaiveDate {
+    let created = local_date_from_ts(habit.created_at).unwrap_or(NaiveDate::MIN);
+    match logs.and_then(|m| m.keys().min().copied()) {
+        Some(first) if first < created => first,
+        _ => created,
+    }
+}
+
+/// Whether `habit` is due on `date`, taking its start date and (for
+/// times-per-week habits) completions earlier in the same week into account.
+pub fn is_habit_due(habit: &Habit, logs: Option<&DayTotals>, date: NaiveDate) -> bool {
+    if date < habit_start_date(habit, logs) {
+        return false;
+    }
+    match &habit.schedule {
+        ScheduleKind::TimesPerWeek { target_count } => {
+            if done_on(habit, logs, date) {
+                return true;
+            }
+            let monday = date - Duration::days(i64::from(date.weekday().num_days_from_monday()));
+            let mut done_before = 0u32;
+            let mut d = monday;
+            while d < date {
+                if done_on(habit, logs, d) {
+                    done_before += 1;
+                }
+                d += Duration::days(1);
+            }
+            done_before < *target_count
+        }
+        other => is_due_on_date(other, date),
+    }
+}
+
+fn normalized_unit(kind: HabitKind, unit: &str) -> String {
+    // Timer logs are always stored in minutes, so the unit is fixed.
+    if kind == HabitKind::Timer {
+        "min".to_string()
+    } else {
+        unit.trim().to_string()
     }
 }
 
@@ -106,7 +167,7 @@ impl CoreDb {
                 input.description.trim(),
                 input.kind.as_str(),
                 target,
-                input.unit.trim(),
+                normalized_unit(input.kind, &input.unit),
                 sched_json,
                 input.color.trim(),
                 now
@@ -125,7 +186,11 @@ impl CoreDb {
         if name.is_empty() {
             return Err(CoreError::Validation("habit name cannot be empty".into()));
         }
-        let target_value = input.target_value.unwrap_or(existing.target_value);
+        let target_value = if existing.kind == HabitKind::Boolean {
+            1.0
+        } else {
+            input.target_value.unwrap_or(existing.target_value)
+        };
         if target_value <= 0.0 || !target_value.is_finite() {
             return Err(CoreError::Validation(
                 "target_value must be positive".into(),
@@ -155,10 +220,10 @@ impl CoreDb {
                     .map(|s| s.trim().to_string())
                     .unwrap_or(existing.description),
                 target_value,
-                input
-                    .unit
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or(existing.unit),
+                normalized_unit(
+                    existing.kind,
+                    &input.unit.unwrap_or_else(|| existing.unit.clone()),
+                ),
                 sched_json,
                 input
                     .color
@@ -369,7 +434,7 @@ impl CoreDb {
     }
 
     /// Aggregates all logs into `(habit_id -> (date -> (sum_value, sum_duration_secs)))`.
-    fn load_logs_grouped(&self) -> Result<HashMap<String, HashMap<NaiveDate, (f64, i64)>>> {
+    fn load_logs_grouped(&self) -> Result<HashMap<String, DayTotals>> {
         let mut stmt = self.conn.prepare(
             "SELECT habit_id, date, SUM(value), SUM(duration_secs) FROM habit_logs GROUP BY habit_id, date",
         )?;
@@ -382,7 +447,7 @@ impl CoreDb {
             ))
         })?;
 
-        let mut map: HashMap<String, HashMap<NaiveDate, (f64, i64)>> = HashMap::new();
+        let mut map: HashMap<String, DayTotals> = HashMap::new();
         for r in rows {
             let (hid, date_str, val, dur) = r?;
             if let Ok(d) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
@@ -413,8 +478,8 @@ impl CoreDb {
                 .copied()
                 .unwrap_or((0.0, 0));
 
-            let completed_today = today_value + 1e-6 >= habit.target_value;
-            let due_today = is_due_on_date(&habit.schedule, target_date);
+            let completed_today = met_target(&habit, today_value);
+            let due_today = is_habit_due(&habit, habit_logs, target_date);
             if due_today {
                 due_count += 1;
                 if completed_today {
@@ -476,14 +541,10 @@ impl CoreDb {
             let mut completed_count = 0u32;
 
             for h in &habits {
-                if is_due_on_date(&h.schedule, d) {
+                let logs = grouped.get(&h.id);
+                if is_habit_due(h, logs, d) {
                     due_count += 1;
-                    let val = grouped
-                        .get(&h.id)
-                        .and_then(|m| m.get(&d))
-                        .map(|(v, _)| *v)
-                        .unwrap_or(0.0);
-                    if val + 1e-6 >= h.target_value {
+                    if done_on(h, logs, d) {
                         completed_count += 1;
                     }
                 }
@@ -511,7 +572,7 @@ impl CoreDb {
 
 pub fn compute_streaks(
     habit: &Habit,
-    logs_by_date: Option<&HashMap<NaiveDate, (f64, i64)>>,
+    logs_by_date: Option<&DayTotals>,
     today: NaiveDate,
 ) -> (u32, u32) {
     let Some(map) = logs_by_date else {
@@ -719,5 +780,72 @@ mod tests {
 
         let heatmap = db.get_heatmap("2026-11-30", 7).unwrap();
         assert_eq!(heatmap.len(), 7);
+    }
+
+    #[test]
+    fn times_per_week_is_not_due_once_weekly_target_met() {
+        let mut db = CoreDb::open_in_memory().unwrap();
+        let gym = db
+            .create_habit(CreateHabitInput {
+                name: "Gym".into(),
+                description: "".into(),
+                kind: HabitKind::Boolean,
+                target_value: 1.0,
+                unit: "".into(),
+                schedule: ScheduleKind::TimesPerWeek { target_count: 2 },
+                color: "#22c55e".into(),
+            })
+            .unwrap();
+        // 2026-11-23 is a Monday.
+        db.toggle_boolean_habit(&gym.id, "2026-11-23").unwrap();
+        db.toggle_boolean_habit(&gym.id, "2026-11-24").unwrap();
+
+        let wed = db.get_today_dashboard("2026-11-25").unwrap();
+        assert!(!wed.habits[0].due_today);
+        assert_eq!(wed.due_count, 0);
+
+        let tue = db.get_today_dashboard("2026-11-24").unwrap();
+        assert!(tue.habits[0].due_today && tue.habits[0].completed_today);
+
+        let heat = db.get_heatmap("2026-11-29", 7).unwrap();
+        let ratios: Vec<u32> = heat.iter().map(|d| d.due_count).collect();
+        assert_eq!(ratios, vec![1, 1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn heatmap_ignores_days_before_habit_existed() {
+        let mut db = CoreDb::open_in_memory().unwrap();
+        let h = db
+            .create_habit(CreateHabitInput {
+                name: "Read".into(),
+                description: "".into(),
+                kind: HabitKind::Boolean,
+                target_value: 1.0,
+                unit: "".into(),
+                schedule: ScheduleKind::Daily,
+                color: "#22c55e".into(),
+            })
+            .unwrap();
+        db.toggle_boolean_habit(&h.id, "2020-01-10").unwrap();
+        let heat = db.get_heatmap("2020-01-12", 7).unwrap();
+        let due: Vec<u32> = heat.iter().map(|d| d.due_count).collect();
+        assert_eq!(due, vec![0, 0, 0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn timer_unit_is_always_minutes() {
+        let mut db = CoreDb::open_in_memory().unwrap();
+        let h = db
+            .create_habit(CreateHabitInput {
+                name: "Focus".into(),
+                description: "".into(),
+                kind: HabitKind::Timer,
+                target_value: 25.0,
+                unit: "hours".into(),
+                schedule: ScheduleKind::Daily,
+                color: "#22c55e".into(),
+            })
+            .unwrap();
+        assert_eq!(h.unit, "min");
     }
 }

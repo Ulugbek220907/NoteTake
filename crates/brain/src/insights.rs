@@ -85,9 +85,11 @@ pub fn generate_insights(db: &CoreDb, today_str: &str) -> Result<InsightsReport>
         limit: Some(5000),
         ..Default::default()
     })?;
+    // Note timestamps are UTC; the week boundary is local midnight.
     let week_start_epoch = week_start
         .and_hms_opt(0, 0, 0)
-        .map(|dt| dt.and_utc().timestamp())
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map(|dt| dt.timestamp())
         .unwrap_or(0);
     let notes_written = all_notes
         .iter()
@@ -116,7 +118,7 @@ pub fn generate_insights(db: &CoreDb, today_str: &str) -> Result<InsightsReport>
                 habit_name: Some(hv.habit.name.clone()),
                 title: format!("Protect your {}-day streak", hv.current_streak),
                 message: format!(
-                    "\"{}\" is due today and still open — completing it keeps a {}-day streak alive.",
+                    "\"{}\" is due today and still open. Completing it keeps a {}-day streak alive.",
                     hv.habit.name, hv.current_streak
                 ),
                 impact_score: f64::from(hv.current_streak),
